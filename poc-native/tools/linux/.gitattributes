@@ -1,0 +1,2 @@
+# Linux files: keep LF line endings in the Windows-built release zip (shebang, udev rule)
+* text eol=lf

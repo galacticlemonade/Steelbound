@@ -15,7 +15,7 @@ Steps (everything below --out, which must be outside the source tree):
                  SB_LOC_PLAY=ON, SB_VERSION=<version>. Also a test-only launcher with
                  the built-in self test (-DSB_LAUNCHER_SELFTEST=ON); it is never shipped.
   2. stage/<name>/  package folder: Steelbound.exe, sb_ldr.exe, sb_emu.dll,
-                 sb_native.cfg, profiles/, lang/ (incl. en.lang), res/launcher_bg.png, res/help.css, docs/, README.md,
+                 sb_native.cfg, profiles/, lang/ (incl. en.lang), res/launcher_bg.png, res/help.css, docs/, linux/, README.md,
                  LICENSE, THIRD_PARTY.md, VERSION.txt.
   3. checks:     only the expected files (allow list), no debug or run leftovers, PE
                  hardening flags (poc-native/tools/sec/pe_harden_check.py, if present).
@@ -62,6 +62,8 @@ DIRS = [  # target folder, base, source, allowed file name pattern
     ("lang", "build_h", "Release/lang", r"[a-z]{2}\.lang"),
     ("res", "build_l", "Release/res", r"launcher_bg\.png|help\.css"),
     ("docs", "src", "poc-native/docs/community", r"(?!ALPHA_TESTING\.md$)[A-Za-z0-9_\-]+\.md"),
+    # SBC-BRIDGE: original controller under Linux/Wine (Wine's winusb.dll is a stub)
+    ("linux", "src", "poc-native/tools/linux", r"sbc-bridge\.py|60-steel-battalion-controller\.rules|README\.md"),
 ]
 # W543/W547: only packaged if built (CMake SB_ACCOUNT_HELPER, default OFF); same as make_alpha.OPTIONAL_FILES
 OPTIONAL_FILES = [("sb_account.exe", "build_l", "Release/sb_account.exe")]
