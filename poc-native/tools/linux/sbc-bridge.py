@@ -13,7 +13,7 @@ it as a plain gamepad) and gives it back on exit.
 Usage:
   sbc-bridge.py              run the bridge (Ctrl+C to stop)
   sbc-bridge.py --monitor    also print every report (check the controller without the game)
-  sbc-bridge.py --idle-exit  quit once Steelbound has been gone for a while (for launch scripts)
+  sbc-bridge.py --idle-exit  quit a minute after Steelbound has closed (for launch scripts)
   sbc-bridge.py --fake       no controller: send a synthetic one (testing)
 
 Protocol (datagrams, each "SBC1" + type byte + payload), Steelbound side: input_sbc_usb.c
@@ -38,13 +38,53 @@ VID, PID = 0x0A7B, 0xD000
 PORT = int(os.environ.get("STEELBOUND_SBC_BRIDGE_PORT", "47321"))
 MAGIC = b"SBC1"
 IN_LEN, OUT_LEN, RAW_MAX = 26, 22, 32
-IDLE_EXIT_S = 60          # --idle-exit: seconds without the game before quitting
-IDLE_START_S = 300        # --idle-exit: grace period until the game first says hello
+IDLE_EXIT_S = 60          # --idle-exit: quit this long after the last Steelbound process / hello
+IDLE_START_S = 180        # --idle-exit: never quit earlier than this after starting (slow Proton start)
+STEELBOUND_EXES = {b"steelbound.exe", b"sb_ldr.exe", b"sb_launcher.exe"}
 
 LIBUSB_ERROR_TIMEOUT = -7
 LIBUSB_ERROR_NO_DEVICE = -4
 LIBUSB_ERROR_ACCESS = -3
 LIBUSB_ERROR_BUSY = -6
+LIBUSB_ERROR_IO = -1
+LIBUSB_ERROR_PIPE = -9
+GONE = (LIBUSB_ERROR_NO_DEVICE, LIBUSB_ERROR_IO)  # anything else: log and keep reading
+CLIENT_TTL = 3.0          # a Steelbound socket counts as connected this long after its last hello
+
+# Button names bi0..38 (same order as Steelbound's sbc_test.c), for --monitor
+BUTTONS = ("MainWeapon Fire LockOn Eject CockpitHatch Ignition Start OpenClose MapZoomInOut ModeSelect "
+           "SubMonitor MainMonZoomIn MainMonZoomOut FSS Manipulator LineColorChange Washing Extinguisher "
+           "Chaff TankDetach Override NightScope F1 F2 F3 MainWeaponControl SubWeaponControl MagazineChange "
+           "Comm1 Comm2 Comm3 Comm4 Comm5 SightChange Tog:FilterControl Tog:OxygenSupply Tog:FuelFlowRate "
+           "Tog:BufferMaterial Tog:VTLocation").split()
+GEARS = {7: "R", 8: "N", 9: "1", 10: "2", 11: "3", 12: "4", 13: "5"}
+
+
+def describe(r):
+    """Readable summary of one IN report (layout as in Steelbound's sbc_usb_parse_report)."""
+    if len(r) < IN_LEN or r[0] != 0 or r[1] != IN_LEN:
+        return "UNEXPECTED report (len %d): %s" % (len(r), r.hex(" "))
+    bits = r[2] | r[3] << 8 | r[4] << 16 | r[5] << 24 | (r[6] & 0x7F) << 32
+    pressed = [n for i, n in enumerate(BUTTONS) if bits >> i & 1]
+    sb = lambda v: v - 256 if v > 127 else v
+    return ("aim %3d,%3d  rot %4d  sight %4d,%4d  pedals L%3d M%3d R%3d  tuner %2d  gear %s  buttons: %s"
+            % (r[9], r[11], sb(r[13]), sb(r[15]), sb(r[17]), r[19], r[21], r[23], r[24] & 15,
+               GEARS.get(r[25], "?%d" % r[25]), " ".join(pressed) or "-"))
+
+
+def steelbound_running():
+    """True if a Steelbound launcher or game process runs (Wine shows them as C:\\...\\<name>.exe)."""
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % d, "rb") as f:
+                a0 = f.read(1024).split(b"\0", 1)[0]
+        except OSError:
+            continue
+        if a0.replace(b"\\", b"/").rsplit(b"/", 1)[-1].lower() in STEELBOUND_EXES:
+            return True
+    return False
 
 
 def log(msg):
@@ -71,6 +111,7 @@ class Usb:
         lib.libusb_interrupt_transfer.argtypes = [vp, ctypes.c_ubyte, u8p, i, ip, ctypes.c_uint]
         lib.libusb_control_transfer.argtypes = [vp, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint16,
                                                 ctypes.c_uint16, u8p, ctypes.c_uint16, ctypes.c_uint]
+        lib.libusb_clear_halt.argtypes = [vp, ctypes.c_ubyte]
         lib.libusb_error_name.argtypes = [i]
         lib.libusb_error_name.restype = ctypes.c_char_p
         lib.libusb_get_device_list.argtypes = [vp, ctypes.POINTER(ctypes.POINTER(vp))]
@@ -124,6 +165,7 @@ class Controller:
         self.h = h
         self._find_endpoints()
         self.initial = self._get_report()
+        log("initial state via GET_REPORT: %s" % (self.initial.hex(" ") if self.initial else "none (normal)"))
         log("controller opened (IN 0x%02x, OUT 0x%02x)" % (self.ep_in, self.ep_out))
         return True
 
@@ -221,13 +263,16 @@ def main():
     usb = None if a.fake else Usb()
     dev = FakeController() if a.fake else Controller(usb)
     lock = threading.Lock()
-    st = {"client": None, "seen": 0.0, "last": b"", "stop": False}
+    st = {"clients": {}, "seen": 0.0, "last": b"", "stop": False}
+    stats = {"reports": 0, "timeouts": 0, "odd": 0, "errors": 0}
     started = time.monotonic()
 
     def to_client(pkt):
+        """Send to every Steelbound socket that said hello recently (launcher and game may both listen)."""
+        now = time.monotonic()
         with lock:
-            c = st["client"]
-        if c:
+            cl = [c for c, t in st["clients"].items() if now - t < CLIENT_TTL]
+        for c in cl:
             try:
                 sock.sendto(pkt, c)
             except OSError:
@@ -251,9 +296,22 @@ def main():
                 continue
             rc, data = dev.read()
             if rc == LIBUSB_ERROR_TIMEOUT:
+                stats["timeouts"] += 1
                 continue
-            if rc or len(data) < 2:
-                log("controller disconnected (%s)" % (usb.err(rc) if rc else "short read"))
+            if rc and rc not in GONE:
+                stats["errors"] += 1
+                log("USB read error %s (still reading)" % usb.err(rc))
+                if rc == LIBUSB_ERROR_PIPE:
+                    usb.lib.libusb_clear_halt(dev.h, dev.ep_in)
+                time.sleep(0.05)
+                continue
+            if not rc and len(data) < IN_LEN:
+                stats["odd"] += 1
+                if a.monitor:
+                    log("short packet ignored (len %d): %s" % (len(data), data.hex(" ")))
+                continue
+            if rc:
+                log("controller disconnected (%s)" % usb.err(rc))
                 dev.close()
                 with lock:
                     st["last"] = b""
@@ -262,10 +320,11 @@ def main():
             with lock:
                 changed = data != st["last"]
                 st["last"] = data
+            stats["reports"] += 1
             if changed:
                 to_client(MAGIC + b"I" + data)
                 if a.monitor:
-                    log("report " + data.hex(" "))
+                    log(describe(data))
 
     t = threading.Thread(target=usb_loop, daemon=True)
     t.start()
@@ -277,6 +336,8 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     log("sbc-bridge listening on 127.0.0.1:%d" % PORT)
     sock.settimeout(1.0)
+    next_stats = time.monotonic() + 10
+    alive, next_check = started, 0.0
     try:
         while True:
             try:
@@ -288,8 +349,9 @@ def main():
                 typ = pkt[4:5]
                 if typ == b"H":
                     with lock:
-                        new = st["client"] != addr or now - st["seen"] > 5
-                        st["client"], st["seen"], last = addr, now, st["last"]
+                        new = now - st["clients"].get(addr, -99.0) > CLIENT_TTL
+                        st["clients"][addr] = st["seen"] = now
+                        last = st["last"]
                     if new:
                         log("Steelbound connected from %s:%d" % addr)
                     sock.sendto(MAGIC + (b"I" + last if last else b"W" if dev.h else b"N"), addr)
@@ -297,11 +359,24 @@ def main():
                     rc = dev.write(pkt[5:5 + OUT_LEN])
                     if rc and a.monitor:
                         log("LED write failed: %s" % usb.err(rc))
-            if a.idle_exit:
+            if a.monitor and now >= next_stats:
+                next_stats = now + 10
+                with lock:
+                    ncl = sum(1 for t in st["clients"].values() if now - t < CLIENT_TTL)
+                log("last 10 s: %d reports, %d idle polls, %d short packets, %d errors; %d Steelbound connection(s); "
+                    "controller %s" % (stats["reports"], stats["timeouts"], stats["odd"], stats["errors"], ncl,
+                                       "open" if dev.h else "not open"))
+                for k in stats:
+                    stats[k] = 0
+            if a.idle_exit and now >= next_check:
+                # Stay while Steelbound runs, even when it does not talk to the bridge (launcher idle).
+                next_check = now + 5
                 with lock:
                     seen = st["seen"]
-                if (seen and now - seen > IDLE_EXIT_S) or (not seen and now - started > IDLE_START_S):
-                    log("Steelbound gone - exiting")
+                if now - seen < IDLE_EXIT_S or steelbound_running():
+                    alive = now
+                if now - alive > IDLE_EXIT_S and now - started > IDLE_START_S:
+                    log("Steelbound closed - exiting")
                     break
     except KeyboardInterrupt:
         pass

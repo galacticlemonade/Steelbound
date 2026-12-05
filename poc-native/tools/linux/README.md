@@ -45,7 +45,7 @@ Steelbound finds it on its own when it runs under Wine/Proton. The controller ca
 and plugged in again during play, as on Windows.
 
 To start it automatically with the game, add this line to your launch script before the line
-that starts Proton/Wine (`--idle-exit` quits it a minute after the game closes, and does nothing
+that starts Proton/Wine (`--idle-exit` keeps it running while Steelbound runs, quits it a minute after Steelbound closes, and does nothing
 if a bridge is already running):
 
 ```bash
